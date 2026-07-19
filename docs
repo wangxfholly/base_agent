@@ -1,1 +1,791 @@
 
+# Agent Framework Skeleton 架构设计文档
+
+## 1. 背景和学习问题整理
+
+这份文档整理当前 Agent 框架骨架的设计思路。它来自一次从原业务仓库抽离框架的学习和重构过程，重点回答以下问题：
+
+- 这个仓库的 Agent 本质是什么？
+- LangGraph 图是什么样的？
+- `AgentState` 应该怎么理解？
+- Skill / Tool 是如何加载和隔离的？
+- 多用户场景下工具权限如何控制？
+- HITL 是不是把信息透传给用户？
+- checkpoint 恢复是不是 LangGraph 自带能力？
+- tool 查到的数据是否应该给 LLM？
+- 哪些运行时依赖不能进入 `AgentState`？
+- 表设计是否属于框架能力，是否应该保留？
+
+最终结论是：本仓库保留为一个业务无关的 Agent Framework Skeleton，删除业务实现，但保留 Agent 系统的核心工程结构、执行状态、工具隔离、HITL 抽象、checkpoint 注入点和通用执行记录表。
+
+## 2. 当前框架定位
+
+当前框架不是完整业务 Agent 产品，而是一个可被具体业务接入的 Agent 应用底座：
+
+```text
+FastAPI 入口
+  -> Runtime Bootstrap
+  -> LangGraph StateGraph
+  -> AgentState 执行现场
+  -> Plan / Execute / HITL / Summarize
+  -> Dynamic Tool Registry
+  -> Recording Tables
+  -> Optional Checkpoint
+```
+
+保留的框架能力：
+
+- FastAPI 最小入口。
+- LangGraph 图拓扑。
+- `AgentState`、`Plan`、`PlanStep`。
+- Plan -> Execute -> HITL -> Summarize 主流程。
+- LangChain `bind_tools` 工具调用循环。
+- 动态工具注册和当前任务工具隔离。
+- HITL 输入/确认抽象。
+- `TaskRecorder` 记录接口。
+- Thread -> Task -> Step -> StepDetail 通用记录表。
+- checkpoint 注入点。
+- runtime context 注入机制。
+
+已经删除的业务能力：
+
+- 账户、钱包、平台、场景等业务语义。
+- Fornax / TCC 技能配置。
+- 内部 RPC / Thrift 客户端。
+- 原业务 DAO / Service。
+- 生产 AG-UI session / event / run store。
+- 原业务 prompt、权限、风控和 LLM Shield 接入。
+
+## 3. 系统分层
+
+当前代码分层如下：
+
+```text
+agent_framework_skeleton/
+  api/              # 最小 HTTP API schema/router
+  graph/            # LangGraph 图、状态、节点
+  tools/            # 基础工具 + 动态工具注册中心
+  interaction/      # HITL 输入/确认模型
+  recording/        # TaskRecorder 接口 + 通用记录表
+  runtime/          # runtime context、bootstrap、protocol input 转换
+```
+
+### 3.1 API 层
+
+API 层只负责把协议输入转为图输入：
+
+```text
+HTTP request
+  -> ChatRequest
+  -> create_initial_state
+  -> runtime.build_config
+  -> graph.ainvoke
+  -> ChatResponse
+```
+
+API 层不绑定具体业务鉴权、DB、RPC、模型供应商。
+
+### 3.2 Runtime 层
+
+Runtime 层负责注入不可序列化依赖：
+
+```text
+AgentRuntimeContext
+  - llm
+  - base_tools
+  - registry
+  - recorder
+  - interaction
+  - cancel_checker
+```
+
+这些对象不进入 `AgentState`，而是通过 `RunnableConfig.configurable.runtime_context` 注入。
+
+### 3.3 Graph 层
+
+Graph 层负责 LangGraph 状态机：
+
+```text
+START
+  -> task_pre_process
+  -> skill_process
+  -> planner
+  -> preload_planned_skills
+  -> show_plan
+  -> execute_agent
+      -> execute_tools -> execute_agent
+      -> hitl -> execute_agent
+      -> collect_results
+  -> summarize
+  -> END
+```
+
+Graph 层不直接依赖 DB、HTTP Request、外部 RPC 或具体前端协议。
+
+### 3.4 Tools 层
+
+Tools 层保留两类能力：
+
+- 基础工具：所有任务都能使用的框架工具，例如 `collect_missing_params`、`report_progress`、`update_step_status`。
+- 动态工具：由 `DynamicToolRegistry` 管理的业务工具，按当前任务激活。
+
+### 3.5 Interaction 层
+
+Interaction 层只定义 HITL 语义：
+
+```text
+HumanRequest
+HumanResponse
+HumanDecision
+HumanRequestKind
+```
+
+具体前端协议，例如 AG-UI、CLI、WebSocket、飞书，由接入方实现 `InteractionPort`。
+
+### 3.6 Recording 层
+
+Recording 层保留两部分：
+
+- `TaskRecorder` Protocol：图节点使用的记录接口。
+- SQLAlchemy 通用记录表：`agent_thread`、`agent_task`、`agent_step`、`agent_step_detail`。
+
+DAO / Service 不在框架内提供，由业务接入方按自己的存储策略实现。
+
+## 4. LangGraph 图设计
+
+### 4.1 图拓扑
+
+图拓扑在 `agent_framework_skeleton/graph/agent.py`：
+
+```text
+START
+  ↓
+task_pre_process
+  ↓
+skill_process
+  ↓
+planner
+  ↓
+preload_planned_skills
+  ↓
+show_plan
+  ↓
+execute_agent
+  ├── execute_tools → execute_agent
+  ├── hitl → execute_agent
+  └── collect_results
+        ↓
+      summarize
+        ↓
+       END
+```
+
+### 4.2 Plan 阶段
+
+Plan 阶段回答：
+
+```text
+用户想做什么？
+需要分几步？
+需要哪些能力和工具？
+```
+
+节点：
+
+- `task_pre_process`：创建任务执行现场。
+- `skill_process`：处理用户指定能力或工具。
+- `planner`：生成结构化 `Plan`。
+- `preload_planned_skills`：根据计划激活需要的工具。
+- `show_plan`：将计划展示给交互层。
+
+### 4.3 Execute 阶段
+
+Execute 阶段回答：
+
+```text
+当前步骤应该调用哪个工具？
+工具结果如何进入下一轮推理？
+是否需要用户补参或确认？
+```
+
+节点：
+
+- `execute_agent`：给 LLM 绑定当前允许的工具，让 LLM 产出 tool calls。
+- `execute_tools`：后端真正执行工具，并返回 `ToolMessage`。
+- `hitl`：处理缺参输入和写操作确认。
+
+### 4.4 Output 阶段
+
+Output 阶段回答：
+
+```text
+各步骤结果是什么？
+最终应该如何回复用户？
+```
+
+节点：
+
+- `collect_results`：收集步骤结果。
+- `summarize`：生成最终回答并结束任务。
+
+## 5. AgentState 设计
+
+`AgentState` 是 LangGraph 的可序列化执行现场。它保存“执行到了哪里、已经知道了什么”。
+
+当前字段：
+
+```text
+messages
+original_query
+thread_id
+plan
+specified_skills
+filtered_skills
+skill_cache
+current_step_id
+active_mcp_tool_names
+collected_params
+step_results
+execution_count
+final_answer
+```
+
+设计原则：
+
+- `AgentState` 必须可 checkpoint。
+- 不保存 LLM client、tool object、DB session、Redis client、HTTP request、SSE connection 等运行时对象。
+- 工具只保存工具名，例如 `active_mcp_tool_names`，不保存工具对象。
+- HITL 用户补参可以进入 `messages` 或 `collected_params`，但敏感身份信息不应进入 prompt。
+
+## 6. RuntimeContext 设计
+
+`AgentRuntimeContext` 保存不可序列化的运行时依赖。
+
+典型运行时依赖：
+
+```text
+LLM client
+BaseTool objects
+DynamicToolRegistry
+TaskRecorder
+InteractionPort
+cancel_checker
+```
+
+这些对象通常包含：
+
+- HTTP client / SDK client。
+- 函数引用 / lambda / callback。
+- DB session / Redis client / MQ producer。
+- lock / event / queue。
+- 前端连接或请求上下文。
+
+它们不能安全地 `json.dumps`，也不应该保存进 LangGraph checkpoint。
+
+核心原则：
+
+```text
+AgentState 保存可恢复状态；
+RuntimeContext 保存恢复后需要重新插上的运行设备。
+```
+
+## 7. Tool 激活和隔离
+
+### 7.1 为什么不能把所有工具给 LLM
+
+系统可能有很多候选工具：
+
+```text
+query_order
+query_wallet
+submit_charge
+cancel_order
+update_profile
+```
+
+如果全部 bind 给 LLM，会带来：
+
+- 工具误用风险。
+- 权限越界风险。
+- prompt 膨胀。
+- 多用户工具可见范围串用。
+
+因此框架保留动态工具注册机制。
+
+### 7.2 DynamicToolRegistry
+
+`DynamicToolRegistry` 有两个池子：
+
+```text
+_tool_pool
+  全局候选工具池
+
+_active_tools
+  当前进程激活工具缓存
+```
+
+但真正控制当前任务能用什么工具的是：
+
+```text
+AgentState.active_mcp_tool_names
+```
+
+执行时：
+
+```python
+dynamic_tools = registry.get_active_tools_by_names(
+    state["active_mcp_tool_names"]
+)
+all_tools = base_tools + executor_tools + dynamic_tools
+llm.bind_tools(all_tools)
+```
+
+隔离原则：
+
+```text
+Registry 管工具对象在哪里；
+AgentState 管当前任务能用哪些工具；
+bind_tools 只把当前 AgentState 允许的工具交给 LLM。
+```
+
+### 7.3 多用户隔离
+
+用户 A：
+
+```text
+active_mcp_tool_names = ["query_order"]
+```
+
+用户 B：
+
+```text
+active_mcp_tool_names = ["submit_charge"]
+```
+
+即使两个用户共享一个工具池，执行时也只读取各自 `AgentState.active_mcp_tool_names`，因此 LLM 看到的工具列表不同。
+
+## 8. Tool 使用权限
+
+当前骨架没有内置具体用户权限判断，但设计上应加入可插拔权限策略。
+
+### 8.1 Tool 使用权限
+
+Tool 使用权限判断：
+
+```text
+这个用户能不能使用 query_order 这个 tool？
+```
+
+推荐在工具激活前做：
+
+```text
+requested_tool_names
+  -> ToolAuthorizationPolicy
+  -> authorized_tool_names
+  -> registry.register_tools
+  -> AgentState.active_mcp_tool_names
+```
+
+没权限的工具不进入 `active_mcp_tool_names`，LLM 从一开始就看不到。
+
+### 8.2 工具执行前二次校验
+
+还应在 `execute_tools` 做防御式校验：
+
+```text
+LLM 产出 tool_call
+  -> 检查 tool_name 是否在当前用户授权工具列表
+  -> 检查 tool_name 是否在 AgentState.active_mcp_tool_names
+  -> 允许才执行
+```
+
+不能只依赖“LLM 没看到就不会调用”。
+
+## 9. 用户信息和资源权限
+
+查询订单这类场景需要区分两种权限：
+
+```text
+Tool 使用权限：
+  用户能不能调用 query_order？
+
+资源访问权限：
+  用户能不能查询 order_id=123？
+```
+
+推荐多层控制：
+
+```text
+Agent 框架层：
+  控制用户能不能使用某个 tool
+
+Tool / MCP 层：
+  控制用户能不能访问具体资源
+
+业务服务层：
+  做最终资源权限校验
+```
+
+用户身份信息应该放在 runtime / tool execution context，而不是给 LLM：
+
+```text
+可以给 RuntimeContext / tool wrapper / MCP metadata：
+  user_id
+  tenant_id
+  roles
+  permissions
+  auth scope
+
+不应该给 LLM prompt：
+  token
+  完整权限列表
+  用户画像
+  内部鉴权上下文
+```
+
+LLM 只应看到：
+
+```text
+query_order(order_id: string)
+```
+
+工具执行时由后端自动注入 `user_context`，用于权限判断。
+
+## 10. Tool 结果和 LLM 数据边界
+
+Tool 查到的信息不应默认完整给 LLM。
+
+推荐将工具结果分层：
+
+```text
+raw_result
+  工具原始结果，默认不进 LLM
+
+model_result
+  给 LLM 的最小脱敏摘要
+
+user_result
+  给前端/用户展示的结构化数据
+
+artifact_ref
+  大对象或敏感对象的引用
+```
+
+示例：查询订单返回完整数据：
+
+```json
+{
+  "order_id": "123",
+  "status": "shipped",
+  "receiver_name": "张三",
+  "receiver_phone": "13812345678",
+  "address": "北京市朝阳区...",
+  "internal_risk_tag": "xxx"
+}
+```
+
+给 LLM 的 `model_result` 应该是：
+
+```json
+{
+  "order_exists": true,
+  "status": "shipped",
+  "summary": "订单已发货，可继续查询物流。"
+}
+```
+
+给前端的 `user_result` 可以是：
+
+```json
+{
+  "order_id": "123",
+  "status": "已发货",
+  "receiver_phone": "138****5678",
+  "address": "北京市朝阳区***"
+}
+```
+
+不应给 LLM：
+
+- 完整手机号。
+- 完整地址。
+- 证件号。
+- token。
+- 内部风控原因。
+- 完整日志。
+- 完整用户画像。
+
+当前骨架的 `execute_tools_node` 仍是简化实现，后续应补 `ToolResultPolicy` 或 `ToolResultRenderer`，确保只有 `model_result` 进入 `ToolMessage`。
+
+## 11. HITL 设计
+
+HITL 表示 Human In The Loop，即执行中需要人参与。
+
+当前保留两种交互：
+
+```text
+INPUT：
+  缺参数时向用户收集信息。
+
+APPROVAL：
+  写操作或高风险操作前让用户确认。
+```
+
+设计原则：
+
+- HITL 请求通过 `InteractionPort.request_human()` 发给具体协议适配层。
+- 框架不绑定 AG-UI、CLI、WebSocket 或飞书。
+- 用户取消时任务或步骤应进入明确终态。
+- 用户补参后，补参结果可以进入 `messages` 和 `collected_params`。
+- 用户确认写操作后，建议由系统直接执行原工具，避免再让 LLM 重新决策导致参数漂移。
+
+## 12. Checkpoint 和恢复
+
+恢复机制的内核来自 LangGraph：
+
+```text
+checkpoint
+interrupt()
+Command(resume=...)
+```
+
+当前框架不绑定具体 checkpoint 存储，只保留注入点：
+
+```python
+compile_agent(checkpointer=None)
+```
+
+接入方可以选择：
+
+- LangGraph `MemorySaver`。
+- Redis saver。
+- 自定义 DB saver。
+
+恢复时，checkpoint 保存的是 `AgentState`，不保存 `AgentRuntimeContext`。
+
+因此恢复后需要重新注入：
+
+- LLM client。
+- tools。
+- registry。
+- recorder。
+- interaction adapter。
+- cancel checker。
+
+## 13. 记忆设计
+
+当前框架有三类“记忆”位置：
+
+### 13.1 当前任务内记忆
+
+`AgentState.messages` 和 `collected_params` 保存当前任务内上下文。
+
+### 13.2 可恢复执行现场
+
+接入 checkpointer 后，可以保存：
+
+- `messages`
+- `plan`
+- `current_step_id`
+- `active_mcp_tool_names`
+- `collected_params`
+- `step_results`
+
+### 13.3 任务历史记录
+
+`recording.models` 提供通用表：
+
+```text
+agent_thread
+agent_task
+agent_step
+agent_step_detail
+```
+
+它们记录执行历史，但当前框架不实现 DAO / Service。
+
+当前框架没有内置长期用户记忆：
+
+- 不记用户偏好。
+- 不记用户画像。
+- 不内置向量库。
+- 不内置知识库检索。
+- 不做跨会话 profile memory。
+
+如需长期记忆，应新增独立 `MemoryPort`，通过 runtime 注入，不直接写死在图节点里。
+
+## 14. 通用记录表设计
+
+保留表设计是因为执行记录本身是 Agent 框架能力。
+
+### 14.1 agent_thread
+
+表示一次会话，通常对应 checkpoint 的 `thread_id`。
+
+关键字段：
+
+- `thread_id`
+- `status`
+- `metadata_json`
+- `last_active_time`
+- `version`
+- `create_time`
+- `modify_time`
+
+### 14.2 agent_task
+
+表示一次用户请求。
+
+关键字段：
+
+- `task_id`
+- `thread_id`
+- `run_id`
+- `status`
+- `status_detail`
+- `origin_query`
+- `plan_snapshot`
+- `final_answer`
+- `error_message`
+- `metadata_json`
+- `finish_time`
+
+### 14.3 agent_step
+
+表示计划中的一步。
+
+关键字段：
+
+- `step_id`
+- `task_id`
+- `thread_id`
+- `run_id`
+- `step_no`
+- `status`
+- `name`
+- `result`
+- `error_message`
+- `metadata_json`
+- `finish_time`
+
+### 14.4 agent_step_detail
+
+表示步骤内的明细事件，例如 LLM 输出、tool call、HITL。
+
+关键字段：
+
+- `detail_id`
+- `step_id`
+- `task_id`
+- `thread_id`
+- `run_id`
+- `detail_type`
+- `status`
+- `content`
+- `metadata_json`
+- `sort_order`
+
+### 14.5 为什么不保留业务字段
+
+以下字段没有放在框架表里：
+
+- `user_id`
+- `employee_id`
+- `target_id`
+- `target_type`
+- `platform`
+- `app_id`
+- `scene`
+- `skill_keys`
+
+原因是这些字段属于具体业务上下文。框架层只保留通用执行记录层级，业务接入方可以通过 `metadata_json` 或扩展表补充。
+
+## 15. 当前仍需补齐的设计
+
+当前骨架还缺以下框架能力：
+
+### 15.1 ToolAuthorizationPolicy
+
+用于判断：
+
+```text
+当前用户能不能使用某个 tool？
+```
+
+建议新增：
+
+```text
+tools/authorization.py
+```
+
+包含：
+
+- `UserContext`
+- `ToolPermission`
+- `ToolAuthorizationPolicy`
+
+### 15.2 ToolResultPolicy
+
+用于控制：
+
+```text
+tool raw result 哪些给 LLM？
+哪些给前端？
+哪些只留 artifact？
+```
+
+建议新增：
+
+```text
+tools/result_policy.py
+```
+
+包含：
+
+- `ToolResult`
+- `ToolResultPolicy`
+- `ToolResultSanitizer`
+
+### 15.3 Checkpoint 示例实现
+
+框架只保留注入点，后续可以增加一个 examples：
+
+```text
+examples/checkpoint_memory.py
+examples/checkpoint_redis.py
+```
+
+### 15.4 Recording DAO 示例
+
+目前有 SQLAlchemy model，没有 DAO / Service。可以增加示例：
+
+```text
+examples/sqlalchemy_recorder.py
+```
+
+但不要把具体业务 DAO 放进框架核心。
+
+## 16. 最终架构原则
+
+当前框架的核心原则：
+
+```text
+1. LLM 只做语言理解、计划生成、工具选择和结果表达。
+2. 权限判断必须在后端确定性代码中完成。
+3. 用户身份不进入 LLM prompt。
+4. 工具结果默认不完整进入 LLM，只给最小脱敏摘要。
+5. AgentState 只保存可序列化执行现场。
+6. RuntimeContext 保存不可序列化运行时依赖。
+7. DynamicToolRegistry 管工具对象，AgentState 管当前任务可用工具名。
+8. HITL 是框架抽象，不绑定具体前端协议。
+9. 记录表属于框架能力，但业务字段不属于框架。
+10. checkpoint 是可插拔能力，框架不绑定 Redis 或 DB。
+```
+
+一句话总结：
+
+```text
+这是一个可接入业务的 Agent 应用底座：
+保留状态机、工具循环、HITL、记录表和恢复注入点；
+把权限、用户上下文、工具结果脱敏、前端协议、DAO 和具体业务服务留给接入方实现。
+```
